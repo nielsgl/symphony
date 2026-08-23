@@ -8,7 +8,7 @@ import type {
   ProgressSignals,
   RetryDelayType
 } from '../types';
-import { normalizeOperatorReasonNote, reasonNoteRequiredFailure } from './blocked-input-recovery';
+import { activeAutomationFaultFailure, normalizeOperatorReasonNote, reasonNoteRequiredFailure } from './blocked-input-recovery';
 
 export interface OperatorControlScheduleRetryParams {
   issue_id: string;
@@ -328,6 +328,10 @@ export async function coordinateRequeueIssue(
     return { ok: true, issue_id: retry.issue_id, retry_attempt: retry.attempt };
   }
 
+  const automationFault = activeAutomationFaultFailure(context.state, issue_identifier);
+  if (automationFault) {
+    return automationFault;
+  }
   return { ok: false, code: 'unsupported_transition', message: `Issue ${issue_identifier} is not running, blocked, or retrying` };
 }
 

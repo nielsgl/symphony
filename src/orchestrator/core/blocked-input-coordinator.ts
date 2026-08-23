@@ -14,7 +14,7 @@ import type {
   RetryDelayType,
   MissingToolOutputRecoveryState
 } from '../types';
-import { normalizeOperatorReasonNote, reasonNoteRequiredFailure } from './blocked-input-recovery';
+import { activeAutomationFaultFailure, normalizeOperatorReasonNote, reasonNoteRequiredFailure } from './blocked-input-recovery';
 import type { DispatchGraphContext } from './execution-graph-persistence';
 
 export interface BlockedInputScheduleParams {
@@ -494,6 +494,10 @@ export async function resumeBlockedIssue(
   }
   const blocked = Array.from(context.state.blocked_inputs.values()).find((entry) => entry.issue_identifier === issue_identifier);
   if (!blocked) {
+    const automationFault = activeAutomationFaultFailure(context.state, issue_identifier);
+    if (automationFault) {
+      return automationFault;
+    }
     return {
       ok: false,
       code: 'issue_not_blocked',
