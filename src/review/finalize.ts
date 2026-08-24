@@ -41,6 +41,24 @@ function verdictForRoute(route: ReviewRoute): ReviewVerdict {
   return 'reset';
 }
 
+// Green checks gate the App approval, which only passing routes ever submit. The send-back
+// routes exist precisely for red CI, so they require a settled check set instead: the review
+// must still describe a decided PR, but a failing one no longer traps the issue in the gate.
+export function checksRequirementForRoute(route: ReviewRoute): 'green' | 'settled' {
+  return verdictForRoute(route) === 'pass' ? 'green' : 'settled';
+}
+
+function assertChecksSatisfyRoute(
+  route: ReviewRoute,
+  snapshot: { checks_green: boolean; checks_settled: boolean }
+): void {
+  if (checksRequirementForRoute(route) === 'green') {
+    if (!snapshot.checks_green) throw new Error('review_finalize_checks_not_green');
+    return;
+  }
+  if (!snapshot.checks_settled) throw new Error('review_finalize_checks_unsettled');
+}
+
 function assertReviewBody(body: string): void {
   if (!body.trim()) throw new Error('review_finalize_body_empty');
   if (body.includes('### Review Receipt')) throw new Error('review_finalize_body_contains_receipt');
@@ -81,8 +99,16 @@ export async function finalizeAgentReview(options: FinalizeOptions): Promise<Fin
   const reviewerLogin = options.env.SYMPHONY_REVIEWER_APP_LOGIN ?? 'symphony-reviewer[bot]';
   const snapshot = await client.fetchSnapshot(repository, options.pr, reviewerLogin);
   if (snapshot.state !== 'open' || snapshot.draft) throw new Error('review_finalize_pr_not_ready');
+  // A PR opened against the wrong base branch fails the approval gate at the
+  // very end of the pipeline; when the orchestrator exports the workflow's
+  // base ref, refuse to finalize against it so the review turn surfaces the
+  // misconfigured PR immediately with an actionable error.
+  const expectedBaseRef = options.env.SYMPHONY_BASE_REF?.trim().replace(/^origin\//, '');
+  if (expectedBaseRef && snapshot.base_ref !== expectedBaseRef) {
+    throw new Error(`review_finalize_pr_base_mismatch:pr=${snapshot.base_ref},workflow=${expectedBaseRef}`);
+  }
   if (snapshot.head_sha !== headSha) throw new Error('review_finalize_head_mismatch');
-  if (!snapshot.checks_green) throw new Error('review_finalize_checks_not_green');
+  assertChecksSatisfyRoute(options.route, snapshot);
 
   const artifactHash = reviewSha256(reviewBody);
   const receipt: ReviewReceiptV2 = {
