@@ -2,6 +2,13 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 
 import { REASON_CODES } from '../observability/reason-codes';
+import {
+  collectExternalReviewEvidence,
+  EXTERNAL_REVIEW_ABSENT,
+  resolveExternalReviewPolicy,
+  type ExternalReviewEvidence,
+  type ExternalReviewPolicy
+} from './external-review';
 
 export interface GitHubPullRequestSnapshot {
   repository: string;
@@ -14,7 +21,10 @@ export interface GitHubPullRequestSnapshot {
   draft: boolean;
   state: string;
   checks_green: boolean;
+  checks_settled: boolean;
   review_decision: string | null;
+  unresolved_review_threads: number;
+  external_review: ExternalReviewEvidence;
   semantic_context: Record<string, unknown>;
   context_sha256: string;
 }
@@ -23,6 +33,7 @@ interface GitHubClientOptions {
   token?: string;
   fetchFn?: typeof fetch;
   apiBase?: string;
+  externalReviewPolicy?: ExternalReviewPolicy;
 }
 
 interface GhApiFetchOptions {
@@ -126,11 +137,13 @@ export class GitHubReviewClient {
   private readonly token: string;
   private readonly fetchFn: typeof fetch;
   private readonly apiBase: string;
+  private readonly externalReviewPolicy: ExternalReviewPolicy;
 
   constructor(options: GitHubClientOptions = {}) {
     this.token = options.token ?? resolveGitHubToken();
     this.fetchFn = options.fetchFn ?? fetch;
     this.apiBase = (options.apiBase ?? 'https://api.github.com').replace(/\/$/, '');
+    this.externalReviewPolicy = options.externalReviewPolicy ?? resolveExternalReviewPolicy(process.env);
   }
 
   async request(pathname: string, init: RequestInit = {}): Promise<unknown> {
@@ -232,6 +245,13 @@ export class GitHubReviewClient {
             pullRequest(number: $number) {
               reviewDecision
               reviewThreads(first: 100) { nodes { id isResolved } pageInfo { hasNextPage } }
+              timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+                nodes {
+                  __typename
+                  ... on PullRequestCommit { commit { oid committedDate } }
+                  ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } }
+                }
+              }
             }
           }
         }`,
@@ -260,8 +280,9 @@ export class GitHubReviewClient {
       || left.status.localeCompare(right.status)
       || left.conclusion.localeCompare(right.conclusion)
     );
-    const checksGreen = semanticChecks.length > 0 && semanticChecks.every((check) =>
-      check.status === 'completed' && ['success', 'neutral', 'skipped'].includes(check.conclusion)
+    const checksSettled = semanticChecks.length > 0 && semanticChecks.every((check) => check.status === 'completed');
+    const checksGreen = checksSettled && semanticChecks.every((check) =>
+      ['success', 'neutral', 'skipped'].includes(check.conclusion)
     );
 
     const reviewer = normaliseReviewerLogin(reviewerLogin);
@@ -280,6 +301,59 @@ export class GitHubReviewClient {
       : {};
     if (pageInfo.hasNextPage === true) throw new Error('review_approval_feedback_incomplete');
     const threads = Array.isArray(threadConnection.nodes) ? threadConnection.nodes.map(asRecord) : [];
+    const unresolvedReviewThreads = threads.filter((thread) => thread.isResolved !== true).length;
+    // When did this head appear on the PR? Commit.pushedDate is deprecated, so
+    // the timeline is the source: a HEAD_REF_FORCE_PUSHED_EVENT names its
+    // after-commit and is stamped when GitHub applied the push, which is exact;
+    // a plain push leaves only a PULL_REQUEST_COMMIT node, whose committedDate
+    // is a lower bound (the commit may predate its push). The latest matching
+    // timestamp wins — erring later only tightens the stale-request rule. A
+    // head absent from the last 100 items yields null, which fails closed in
+    // externalReviewSettled rather than aborting the snapshot: unavailability
+    // then settles nothing while the head-bound review path keeps working.
+    const timelineConnection = pullRequestNode.timelineItems && typeof pullRequestNode.timelineItems === 'object'
+      ? pullRequestNode.timelineItems as Record<string, unknown>
+      : {};
+    const timelineNodes = Array.isArray(timelineConnection.nodes)
+      ? timelineConnection.nodes.filter((node): node is Record<string, unknown> =>
+        Boolean(node) && typeof node === 'object' && !Array.isArray(node))
+      : [];
+    const headArrivals = timelineNodes.flatMap((node) => {
+      if (node.__typename === 'HeadRefForcePushedEvent') {
+        const after = node.afterCommit && typeof node.afterCommit === 'object'
+          ? node.afterCommit as Record<string, unknown>
+          : {};
+        return stringValue(after.oid) === headSha && stringValue(node.createdAt) ? [stringValue(node.createdAt)] : [];
+      }
+      if (node.__typename === 'PullRequestCommit') {
+        const commit = node.commit && typeof node.commit === 'object' ? node.commit as Record<string, unknown> : {};
+        return stringValue(commit.oid) === headSha && stringValue(commit.committedDate)
+          ? [stringValue(commit.committedDate)]
+          : [];
+      }
+      return [];
+    }).sort();
+    const headArrivedAt = headArrivals.length > 0 ? headArrivals[headArrivals.length - 1]! : null;
+    // Built from the same payloads the hash is built from, but deliberately kept
+    // out of semantic_context: context_sha256 must stay policy-independent so a
+    // worker and the supervisor hash identical bytes.
+    const externalReview = this.externalReviewPolicy.bot_login
+      ? collectExternalReviewEvidence({
+        headSha,
+        headArrivedAt,
+        policy: this.externalReviewPolicy,
+        reviews: reviews.map((review) => ({
+          login: userLogin(review.user),
+          commit_id: stringValue(review.commit_id),
+          submitted_at: stringValue(review.submitted_at)
+        })),
+        comments: comments.map((comment) => ({
+          login: userLogin(comment.user),
+          body: stringValue(comment.body),
+          created_at: stringValue(comment.created_at)
+        }))
+      })
+      : { ...EXTERNAL_REVIEW_ABSENT };
 
     const semanticContext = {
       repository,
@@ -300,7 +374,8 @@ export class GitHubReviewClient {
           commit_id: stringValue(review.commit_id)
         }))),
       comments: stableById(comments.map((comment) => ({
-        id: numberValue(comment.id), user: userLogin(comment.user), body: stringValue(comment.body)
+        id: numberValue(comment.id), user: userLogin(comment.user), body: stringValue(comment.body),
+        created_at: stringValue(comment.created_at)
       }))),
       inline_comments: stableById(inline.map((comment) => ({
         id: numberValue(comment.id), user: userLogin(comment.user), body: stringValue(comment.body),
@@ -320,7 +395,10 @@ export class GitHubReviewClient {
       draft: pr.draft === true,
       state: stringValue(pr.state),
       checks_green: checksGreen,
+      checks_settled: checksSettled,
       review_decision: reviewDecision,
+      unresolved_review_threads: unresolvedReviewThreads,
+      external_review: externalReview,
       semantic_context: semanticContext,
       context_sha256: crypto.createHash('sha256').update(canonicalJson(semanticContext)).digest('hex')
     };

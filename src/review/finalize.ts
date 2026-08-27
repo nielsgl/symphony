@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { encodeReviewOutcome, normalizeReviewMarkdown, receiptSha256, reviewSha256 } from './contract';
+import {
+  externalReviewHold,
+  resolveExternalReviewPolicy,
+  type ExternalReviewEvidence,
+  type ExternalReviewPolicy
+} from './external-review';
 import { createGhApiFetch, GitHubReviewClient, parseGitHubRemote } from './github-context';
+import { parseWaitExternalArgs, renderWaitExternalResult, waitForExternalReview } from './wait-external';
 import type { AgentReviewOutcome, ReviewReceiptV2, ReviewRoute, ReviewVerdict } from './types';
 
 interface FinalizeOptions {
@@ -41,6 +48,54 @@ function verdictForRoute(route: ReviewRoute): ReviewVerdict {
   return 'reset';
 }
 
+// Green checks gate the App approval, which only passing routes ever submit. The send-back
+// routes exist precisely for red CI, so they require a settled check set instead: the review
+// must still describe a decided PR, but a failing one no longer traps the issue in the gate.
+export function checksRequirementForRoute(route: ReviewRoute): 'green' | 'settled' {
+  return verdictForRoute(route) === 'pass' ? 'green' : 'settled';
+}
+
+// Same split as the checks gate: only the routes that end in an App approval
+// have to prove the review conversation is finished. The send-back routes exist
+// to report unfinished work, so requiring finished feedback of them would trap
+// exactly the issues that need to move.
+export function externalReviewRequirementForRoute(route: ReviewRoute): 'settled' | 'none' {
+  return verdictForRoute(route) === 'pass' ? 'settled' : 'none';
+}
+
+function assertChecksSatisfyRoute(
+  route: ReviewRoute,
+  snapshot: { checks_green: boolean; checks_settled: boolean }
+): void {
+  if (checksRequirementForRoute(route) === 'green') {
+    if (!snapshot.checks_green) throw new Error('review_finalize_checks_not_green');
+    return;
+  }
+  if (!snapshot.checks_settled) throw new Error('review_finalize_checks_unsettled');
+}
+
+// Two conditions of different kinds, and an approval needs both. Unresolved
+// threads are state: someone raised something and nobody closed it. Settlement
+// is liveness: the reviewer has finished with this head. State alone approves
+// the findings that have not been posted yet, which is precisely how an
+// approval lands seconds before the review that contradicts it.
+function assertReviewFeedbackSatisfiesRoute(
+  route: ReviewRoute,
+  snapshot: { unresolved_review_threads: number; external_review: ExternalReviewEvidence },
+  policy: ExternalReviewPolicy
+): void {
+  if (externalReviewRequirementForRoute(route) === 'none') return;
+  // Two distinct refusals: "the reviewer has not spoken" and "the reviewer's
+  // decline vouches for a head nobody requested a review of". Operators react
+  // differently — the first wants patience, the second wants a fresh request.
+  const hold = externalReviewHold(snapshot.external_review, policy);
+  if (hold === 'stale_request') throw new Error('review_finalize_external_review_stale_request');
+  if (hold !== null) throw new Error('review_finalize_external_review_pending');
+  if (snapshot.unresolved_review_threads > 0) {
+    throw new Error(`review_finalize_unresolved_review_threads:${snapshot.unresolved_review_threads}`);
+  }
+}
+
 function assertReviewBody(body: string): void {
   if (!body.trim()) throw new Error('review_finalize_body_empty');
   if (body.includes('### Review Receipt')) throw new Error('review_finalize_body_contains_receipt');
@@ -74,15 +129,26 @@ export async function finalizeAgentReview(options: FinalizeOptions): Promise<Fin
   const reviewBody = normalizeReviewMarkdown(fs.readFileSync(bodyPath, 'utf8'));
   assertReviewBody(reviewBody);
 
+  const externalReviewPolicy = resolveExternalReviewPolicy(options.env);
   const client = options.client ?? new GitHubReviewClient({
     token: options.env.GH_TOKEN ?? options.env.GITHUB_TOKEN,
-    fetchFn: createGhApiFetch({ cwd: root, env: options.env })
+    fetchFn: createGhApiFetch({ cwd: root, env: options.env }),
+    externalReviewPolicy
   });
   const reviewerLogin = options.env.SYMPHONY_REVIEWER_APP_LOGIN ?? 'symphony-reviewer[bot]';
   const snapshot = await client.fetchSnapshot(repository, options.pr, reviewerLogin);
   if (snapshot.state !== 'open' || snapshot.draft) throw new Error('review_finalize_pr_not_ready');
+  // A PR opened against the wrong base branch fails the approval gate at the
+  // very end of the pipeline; when the orchestrator exports the workflow's
+  // base ref, refuse to finalize against it so the review turn surfaces the
+  // misconfigured PR immediately with an actionable error.
+  const expectedBaseRef = options.env.SYMPHONY_BASE_REF?.trim().replace(/^origin\//, '');
+  if (expectedBaseRef && snapshot.base_ref !== expectedBaseRef) {
+    throw new Error(`review_finalize_pr_base_mismatch:pr=${snapshot.base_ref},workflow=${expectedBaseRef}`);
+  }
   if (snapshot.head_sha !== headSha) throw new Error('review_finalize_head_mismatch');
-  if (!snapshot.checks_green) throw new Error('review_finalize_checks_not_green');
+  assertChecksSatisfyRoute(options.route, snapshot);
+  assertReviewFeedbackSatisfiesRoute(options.route, snapshot, externalReviewPolicy);
 
   const artifactHash = reviewSha256(reviewBody);
   const receipt: ReviewReceiptV2 = {
@@ -149,10 +215,19 @@ export async function runReviewCommand(argv: readonly string[], deps: {
   stderr: (text: string) => void;
 }): Promise<number> {
   if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
-    deps.stdout('Usage: symphony review finalize --issue <identifier> --pr <number> --route <route> --body-file <path>\n');
+    deps.stdout(
+      'Usage: symphony review finalize --issue <identifier> --pr <number> --route <route> --body-file <path>\n'
+      + '       symphony review wait-external --pr <number> [--budget-seconds <n>] [--poll-seconds <n>]\n'
+    );
     return 0;
   }
   try {
+    if (argv[0] === 'wait-external') {
+      const parsed = parseWaitExternalArgs(argv);
+      const result = await waitForExternalReview({ ...parsed, cwd: deps.cwd, env: deps.env });
+      deps.stdout(`${renderWaitExternalResult(result)}\n`);
+      return 0;
+    }
     const parsed = parseFinalizeArgs(argv);
     const result = await finalizeAgentReview({ ...parsed, cwd: deps.cwd, env: deps.env });
     deps.stdout(`review_artifact=${result.finalPath}\nreview_receipt=${result.receiptPath}\n${result.envelope}\n`);

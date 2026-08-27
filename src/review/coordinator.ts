@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import type { StructuredLogger } from '../observability';
 import { CANONICAL_EVENT } from '../observability/events';
@@ -7,7 +9,16 @@ import { REASON_CODES } from '../observability/reason-codes';
 import type { Issue, TrackerAdapter } from '../tracker';
 import type { WorkspaceInfo } from '../workspace';
 import type { ReviewApprovalActionRecord, ReviewApprovalActionStatus } from '../persistence';
+import { resolveWorkspaceGitDirectory } from './capsule';
 import { extractReviewArtifact, extractReviewReceipt, receiptSha256, reviewSha256 } from './contract';
+import {
+  externalReviewHold,
+  resolveExternalReviewPolicy,
+  type ExternalReviewEvidence,
+  type ExternalReviewHold,
+  type ExternalReviewPolicy
+} from './external-review';
+import { checksRequirementForRoute, externalReviewRequirementForRoute } from './finalize';
 import { GitHubAppApprovalBroker } from './github-app-broker';
 import { GitHubReviewClient, parseGitHubRemote } from './github-context';
 import type { AgentReviewOutcome, ReviewApprovalResult, ReviewRoute } from './types';
@@ -26,6 +37,7 @@ export interface ReviewApprovalCoordinatorOptions {
     listNonterminalReviewApprovalActions?(): ReviewApprovalActionRecord[];
   };
   githubClient?: GitHubReviewClient;
+  externalReviewPolicy?: ExternalReviewPolicy;
   brokerFactory?: () => Pick<GitHubAppApprovalBroker, 'separatedIdentity' | 'approve'>;
 }
 
@@ -38,6 +50,31 @@ function routeState(route: ReviewRoute): string {
 
 function sameState(left: string, right: string): boolean {
   return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
+// Mirrors the finalize-side gate so the supervisor accepts exactly the routes finalize can mint:
+// green checks for the approval routes, a settled check set for the send-back routes.
+function checksSatisfyRoute(
+  route: ReviewRoute,
+  snapshot: { checks_green: boolean; checks_settled: boolean }
+): boolean {
+  return checksRequirementForRoute(route) === 'green' ? snapshot.checks_green : snapshot.checks_settled;
+}
+
+// Mirrors the finalize-side feedback gate for the same reason the checks gate is
+// mirrored: finalize runs inside the worker and the receipt is a plain hash, so
+// the supervisor has to re-derive the verdict from its own snapshot rather than
+// trust the route the worker minted.
+function feedbackSatisfiesRoute(
+  route: ReviewRoute,
+  snapshot: { unresolved_review_threads: number; external_review: ExternalReviewEvidence },
+  policy: ExternalReviewPolicy
+): { hold: ExternalReviewHold | null; unresolved: number } {
+  if (externalReviewRequirementForRoute(route) === 'none') return { hold: null, unresolved: 0 };
+  return {
+    hold: externalReviewHold(snapshot.external_review, policy),
+    unresolved: snapshot.unresolved_review_threads
+  };
 }
 
 function git(workspace: string, args: string[]): string {
@@ -69,12 +106,15 @@ function canonicalFailureReason(detail: string): string {
 export class ReviewApprovalCoordinator {
   private readonly env: NodeJS.ProcessEnv;
   private readonly client: GitHubReviewClient;
+  private readonly externalReviewPolicy: ExternalReviewPolicy;
 
   constructor(private readonly options: ReviewApprovalCoordinatorOptions) {
     this.env = options.env ?? process.env;
+    this.externalReviewPolicy = options.externalReviewPolicy ?? resolveExternalReviewPolicy(this.env);
     this.client = options.githubClient ?? new GitHubReviewClient({
         token: this.env.GH_TOKEN ?? this.env.GITHUB_TOKEN,
-        fetchFn: options.fetchFn
+        fetchFn: options.fetchFn,
+        externalReviewPolicy: this.externalReviewPolicy
       });
   }
 
@@ -152,6 +192,8 @@ export class ReviewApprovalCoordinator {
         const broker = this.broker();
         const identity = await broker.separatedIdentity();
         const snapshot = await this.client.fetchSnapshot(action.repository, action.pr_number, identity.login);
+        const passRoute = route === 'merging' || route === 'human_review';
+        const feedback = feedbackSatisfiesRoute(route, snapshot, this.externalReviewPolicy);
         if (
           snapshot.state !== 'open'
           || snapshot.draft
@@ -159,13 +201,14 @@ export class ReviewApprovalCoordinator {
           || snapshot.base_sha !== action.base_sha
           || snapshot.head_sha !== action.head_sha
           || snapshot.context_sha256 !== action.github_context_sha256
-          || !snapshot.checks_green
+          || !checksSatisfyRoute(route, snapshot)
+          || feedback.hold !== null
+          || feedback.unresolved > 0
         ) {
           persist('superseded', { reason_code: REASON_CODES.reviewApprovalContextMismatch });
           superseded += 1;
           continue;
         }
-        const passRoute = route === 'merging' || route === 'human_review';
         const effectiveRoute = passRoute && issue.labels.some((label) => label.toLowerCase() === 'human review')
           ? 'human_review'
           : route;
@@ -274,8 +317,7 @@ export class ReviewApprovalCoordinator {
       if (links.length !== 1 || links[0]!.number !== params.outcome.pr_number) {
         return fail('review_approval_pr_binding_ambiguous');
       }
-      const comments = await this.options.tracker.fetch_issue_comments(params.issue.id);
-      const artifacts = comments.flatMap((comment) => {
+      const matchPublishedArtifacts = (comments: { body: string }[]) => comments.flatMap((comment) => {
         const receipt = extractReviewReceipt(comment.body);
         const artifact = extractReviewArtifact(comment.body);
         return receipt && artifact ? [{ receipt, artifact }] : [];
@@ -283,6 +325,45 @@ export class ReviewApprovalCoordinator {
         receiptSha256(receipt) === params.outcome.review_receipt_sha256
         && reviewSha256(artifact) === params.outcome.review_artifact_sha256
       );
+      let artifacts = matchPublishedArtifacts(await this.options.tracker.fetch_issue_comments(params.issue.id));
+      if (artifacts.length === 0) {
+        // The workflow asks the worker to publish final.md as a tracker
+        // comment, but an agent copying kilobytes of markdown by hand drifts
+        // often enough that a receipt-verified review was discarded as
+        // unpublished. The capsule written by `review finalize` holds the
+        // canonical bytes; when they hash-match the outcome, the supervisor
+        // publishes them itself and re-reads. A capsule that does not match
+        // the outcome, or anything other than exactly one published match
+        // afterwards, still fails closed.
+        const gitDirectory = resolveWorkspaceGitDirectory(params.workspace.path);
+        let finalMarkdown: string | null = null;
+        try {
+          finalMarkdown = gitDirectory
+            ? fs.readFileSync(path.join(gitDirectory, 'symphony-review', params.outcome.head_sha, 'final.md'), 'utf8')
+            : null;
+        } catch {
+          finalMarkdown = null;
+        }
+        const capsuleReceipt = finalMarkdown ? extractReviewReceipt(finalMarkdown) : null;
+        const capsuleArtifact = finalMarkdown ? extractReviewArtifact(finalMarkdown) : null;
+        if (
+          !finalMarkdown
+          || !capsuleReceipt
+          || !capsuleArtifact
+          || receiptSha256(capsuleReceipt) !== params.outcome.review_receipt_sha256
+          || reviewSha256(capsuleArtifact) !== params.outcome.review_artifact_sha256
+        ) {
+          return fail('review_approval_receipt_missing_or_duplicate');
+        }
+        await this.options.tracker.create_comment(params.issue.id, finalMarkdown);
+        this.options.logger?.log({
+          level: 'info',
+          event: CANONICAL_EVENT.reviewApproval.artifactPublished,
+          message: 'supervisor published the capsule review artifact as the tracker comment',
+          context: { issue_id: params.issue.id, pr_number: params.outcome.pr_number, head_sha: params.outcome.head_sha }
+        });
+        artifacts = matchPublishedArtifacts(await this.options.tracker.fetch_issue_comments(params.issue.id));
+      }
       if (artifacts.length !== 1) return fail('review_approval_receipt_missing_or_duplicate');
       const { receipt, artifact } = artifacts[0]!;
       if (
@@ -343,18 +424,31 @@ export class ReviewApprovalCoordinator {
       const broker = this.broker();
       const identity = await broker.separatedIdentity();
       const snapshot = await this.client.fetchSnapshot(repository, params.outcome.pr_number, identity.login);
-      if (
-        snapshot.state !== 'open'
-        || snapshot.draft
-        || snapshot.base_ref !== this.options.baseRef.replace(/^origin\//, '')
-        || receipt.base_ref !== snapshot.base_ref
-        || snapshot.base_sha !== receipt.base_sha
-        || snapshot.head_sha !== receipt.head_sha
-        || !snapshot.checks_green
-        || snapshot.context_sha256 !== receipt.github_context_sha256
-      ) {
+      // Named clauses instead of one opaque OR: the operator-facing detail must
+      // say which invariant failed (a PR opened against the wrong base branch
+      // reads very differently from post-review context drift).
+      const workflowBaseRef = this.options.baseRef.replace(/^origin\//, '');
+      const contextMismatches: string[] = [];
+      if (snapshot.state !== 'open') contextMismatches.push('pr_not_open');
+      if (snapshot.draft) contextMismatches.push('pr_draft');
+      if (snapshot.base_ref !== workflowBaseRef) {
+        contextMismatches.push(`pr_base_mismatch(pr=${snapshot.base_ref},workflow=${workflowBaseRef})`);
+      }
+      if (receipt.base_ref !== snapshot.base_ref) contextMismatches.push('receipt_base_ref_drift');
+      if (snapshot.base_sha !== receipt.base_sha) contextMismatches.push('base_sha_drift');
+      if (snapshot.head_sha !== receipt.head_sha) contextMismatches.push('head_sha_drift');
+      if (!checksSatisfyRoute(receipt.route, snapshot)) {
+        contextMismatches.push(
+          checksRequirementForRoute(receipt.route) === 'green' ? 'checks_not_green' : 'checks_unsettled'
+        );
+      }
+      if (snapshot.context_sha256 !== receipt.github_context_sha256) contextMismatches.push('github_context_drift');
+      const feedback = feedbackSatisfiesRoute(receipt.route, snapshot, this.externalReviewPolicy);
+      if (feedback.hold !== null) contextMismatches.push(`external_review_${feedback.hold}`);
+      if (feedback.unresolved > 0) contextMismatches.push(`unresolved_review_threads(${feedback.unresolved})`);
+      if (contextMismatches.length > 0) {
         updateAction('superseded', { reason_code: REASON_CODES.reviewApprovalContextMismatch });
-        return fail(REASON_CODES.reviewApprovalContextMismatch);
+        return fail(`${REASON_CODES.reviewApprovalContextMismatch}:${contextMismatches.join('+')}`);
       }
       this.options.logger?.log({
         level: 'info',

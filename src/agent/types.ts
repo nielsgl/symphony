@@ -88,6 +88,8 @@ export interface AgentRunnerStartInput extends Omit<CodexRunnerStartInput, 'onEv
     issue_identifier: string;
     attempt: number | null;
     symphony_attempt_id?: string;
+    base_ref?: string;
+    external_review?: { bot_login: string; request_marker: string; unavailable_patterns: string[] };
   };
 }
 
@@ -112,6 +114,7 @@ export interface AgentRunResult {
   effective_model?: string | null;
   retryable?: boolean;
   review_outcome?: AgentReviewOutcome | null;
+  review_outcome_error?: string | null;
 }
 
 export interface AgentRunner {
